@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Generated artifacts
+checkout_screenshots/
+results.json
+results_*.json
+*.log
+
+# Local documents
+PROJECT_PLAN.md
+PROGRESS.md
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+
+# Task source documents
+*.pdf
