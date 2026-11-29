@@ -46,16 +46,47 @@ DEFAULT_MAX_STEPS = 60
 DEFAULT_TIMEOUT = 300.0
 DEFAULT_SCREENSHOT_DIR = "checkout_screenshots"
 DEFAULT_OUTPUT = "results.json"
+DEFAULT_LOCALE = "de-DE"
 CHECKOUT_RE = re.compile(r"(checkout|onepage|kasse|cassa)", re.IGNORECASE)
+CHECKOUT_CART_RE = re.compile(r"/checkout/cart(?:/|$)", re.IGNORECASE)
 CLOUDFLARE_TITLE_RE = re.compile(r"just a moment|attention required", re.IGNORECASE)
 
 CURRENT_URL: str | None = None
 CDP_URL: str | None = None
 MAIN_PW: Playwright | None = None
 
-DEFAULT_STEALTH_JS = """
+CHECKOUT_FORM_JS = """
+(() => {
+  const visible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const fields = Array.from(document.querySelectorAll('input, select, textarea')).filter(visible);
+  const signatures = fields.map((el) => [
+    el.name || '',
+    el.id || '',
+    el.getAttribute('autocomplete') || '',
+    el.getAttribute('placeholder') || '',
+    el.getAttribute('aria-label') || '',
+    el.type || ''
+  ].join(' ').toLowerCase());
+  const has = (pattern) => signatures.some((value) => pattern.test(value));
+  const street = has(/street|address|strasse|straße|adresse/);
+  const postal = has(/postcode|postal|zip|plz|postleitzahl/);
+  const city = has(/city|town|ort|stadt/);
+  const country = has(/country|land/);
+  const contact = has(/email|e-mail|phone|telefon|telephone/);
+  const form = street && postal && (city || country || contact);
+  const score = [street, postal, city, country, contact].filter(Boolean).length;
+  return { form, score, fields: fields.length };
+})()
+"""
+
+STEALTH_BASE_JS = """
 Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-Object.defineProperty(navigator, 'languages', {get: () => ['de-DE', 'de', 'en-US', 'en']});
 Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
 window.chrome = window.chrome || {runtime: {}};
 """
@@ -76,47 +107,72 @@ PLATFORM_JS = """
   const lower = html.toLowerCase();
   const generatorNode = document.querySelector('meta[name="generator"]');
   const generator = (generatorNode && generatorNode.content ? generatorNode.content : '').toLowerCase();
-  const has = (value) => lower.includes(value) || generator.includes(value);
-  const result = (platform) => ({ platform, markers });
+  const assets = Array.from(document.querySelectorAll('script[src], link[href]'))
+    .map((el) => (el.getAttribute('src') || el.getAttribute('href') || ''))
+    .join(' ')
+    .toLowerCase();
+  const has = (value) => lower.includes(value) || generator.includes(value) || assets.includes(value);
+  const add = (marker) => { if (!markers.includes(marker)) markers.push(marker); };
 
-  let shopify = false;
-  try { shopify = !!window.Shopify; } catch (e) {}
+  let magento = 0;
+  try {
+    if (localStorage.getItem('mage-cache-storage') != null) {
+      magento += 100;
+      add('localStorage:mage-cache-storage');
+    }
+  } catch (e) {}
+  if (document.querySelector('[data-mage-init]')) { magento += 90; add('data-mage-init'); }
+  if (window.checkoutConfig) { magento += 90; add('window.checkoutConfig'); }
+  if (document.querySelector('script[src*="/mage/"], link[href*="/mage/"]')) { magento += 50; add('mage assets'); }
+  if (has('/static/version')) { magento += 20; add('/static/version'); }
+  if (has('magento_')) { magento += 10; add('magento_'); }
+  if (generator.includes('magento')) { magento += 30; add('generator:magento'); }
+
+  let shopify = 0;
+  try { if (window.Shopify) { shopify += 80; add('window.Shopify'); } } catch (e) {}
   try {
     for (let i = 0; i < localStorage.length; i += 1) {
       const key = localStorage.key(i);
-      if (key && key.indexOf('shopify') === 0) { shopify = true; break; }
+      if (key && key.indexOf('shopify') === 0) { shopify += 40; add('localStorage:shopify'); break; }
     }
   } catch (e) {}
-  if (shopify || has('cdn.shopify.com') || has('shopify-section') || has('/cart.js') || has('powered by shopify') || generator.includes('shopify')) {
-    markers.push('shopify');
-    return result('shopify');
-  }
+  if (has('cdn.shopify.com')) { shopify += 30; add('cdn.shopify.com'); }
+  if (document.querySelector('.shopify-section, [data-shopify]')) { shopify += 20; add('shopify DOM'); }
+  if (generator.includes('shopify')) { shopify += 30; add('generator:shopify'); }
+  if (has('powered by shopify')) { shopify += 10; add('powered by shopify'); }
+  if (has('/cart.js')) { shopify += 5; add('/cart.js'); }
 
-  let shopware = false;
-  try { shopware = !!window.shopware; } catch (e) {}
-  if (shopware || has('/bundles/storefront/') || generator.includes('shopware') || has('shopware')) {
-    markers.push('shopware');
-    return result('shopware');
+  let woocommerce = 0;
+  if (generator.includes('woocommerce')) { woocommerce += 40; add('generator:woocommerce'); }
+  if (document.querySelector('script[src*="/wp-content/plugins/woocommerce/"], link[href*="/wp-content/plugins/woocommerce/"]')) {
+    woocommerce += 40;
+    add('woocommerce assets');
   }
+  if (document.body && document.body.classList.contains('woocommerce')) { woocommerce += 20; add('body.woocommerce'); }
+  if (has('/wp-json/wc/')) { woocommerce += 10; add('/wp-json/wc/'); }
 
-  if (has('jtl_token') || has('jtlshop') || has('jtl-') || has('jtl.')) {
-    markers.push('jtl');
-    return result('jtl');
+  let shopware = 0;
+  try { if (window.shopware) { shopware += 50; add('window.shopware'); } } catch (e) {}
+  if (generator.includes('shopware')) { shopware += 40; add('generator:shopware'); }
+  if (has('/bundles/storefront/')) { shopware += 20; add('/bundles/storefront/'); }
+
+  let jtl = 0;
+  if (has('jtl_token')) { jtl += 40; add('jtl_token'); }
+  if (has('jtlshop')) { jtl += 40; add('jtlshop'); }
+  if (document.querySelector('input[name*="jtl"], form[action*="jtl"], script[src*="jtl"]')) { jtl += 20; add('jtl DOM'); }
+
+  if (has('/wp-content/') || has('/wp-json/')) { add('wordpress assets'); }
+  if (has('shopware')) { add('shopware text'); }
+  if (has('jtl-')) { add('jtl- text'); }
+
+  const scores = { magento, shopify, woocommerce, shopware, jtl };
+  let platform = 'unknown';
+  let best = 0;
+  for (const [name, score] of Object.entries(scores)) {
+    if (score > best) { platform = name; best = score; }
   }
-
-  if (has('/wp-content/') || has('/wp-json/') || has('woocommerce') || generator.includes('woocommerce')) {
-    markers.push('woocommerce');
-    return result('woocommerce');
-  }
-
-  let mage = false;
-  try { mage = localStorage.getItem('mage-cache-storage') != null; } catch (e) {}
-  if (mage || has('mage-cache-storage') || has('data-mage-init') || has('/static/version') || has('magento_') || has('window.checkoutconfig')) {
-    markers.push('magento');
-    return result('magento');
-  }
-
-  return result('unknown');
+  if (best < 20) platform = 'unknown';
+  return { platform, markers, scores };
 })()
 """
 
@@ -168,19 +224,38 @@ def load_urls(path: str) -> list[str]:
     return urls
 
 
+def host_and_port(url: str | None) -> tuple[str, int | None] | None:
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().strip(".")
+        port = parts.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if port in (80, 443):
+        port = None
+    return host, port
+
+
 def host_matches(page_url: str | None, current_url: str | None) -> bool:
-    if not page_url or not current_url:
+    page = host_and_port(page_url)
+    current = host_and_port(current_url)
+    if page is None or current is None:
         return False
-    page_host = (urlparse(page_url).hostname or "").lower().strip(".")
-    current_host = (urlparse(current_url).hostname or "").lower().strip(".")
-    if not page_host or not current_host:
+    page_host, page_port = page
+    current_host, current_port = current
+    if page_port != current_port:
         return False
     if page_host == current_host:
         return True
     if page_host == "www." + current_host or current_host == "www." + page_host:
         return True
-    if page_host.endswith("." + current_host) or current_host.endswith("." + page_host):
-        return True
+    if "." in page_host and "." in current_host:
+        if page_host.endswith("." + current_host) or current_host.endswith("." + page_host):
+            return True
     return False
 
 
@@ -223,6 +298,30 @@ def load_stealth_js(value: str) -> str:
     if "\n" not in value and value.lower().endswith((".js", ".txt")):
         raise SystemExit(f"--stealth-js file not found: {value}")
     return value
+
+
+def parse_locale(value: str | None) -> str:
+    locale = (value or DEFAULT_LOCALE).strip().replace("_", "-")
+    if not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", locale):
+        raise SystemExit("--locale must look like de-DE or en-US")
+    parts = locale.split("-")
+    normalized = [parts[0].lower()]
+    for part in parts[1:]:
+        normalized.append(part.upper() if len(part) == 2 else part)
+    return "-".join(normalized)
+
+
+def build_stealth_js(locale: str, extra: str | None = None) -> str:
+    base = locale.split("-", 1)[0]
+    languages = list(dict.fromkeys([locale, base, "en-US", "en"]))
+    script = (
+        "Object.defineProperty(navigator, 'languages', "
+        f"{{get: () => {json.dumps(languages)}}});\n"
+        + STEALTH_BASE_JS
+    )
+    if extra:
+        script += "\n" + extra
+    return script
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -279,6 +378,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--stealth-js",
         default=os.getenv("MAGENTO_STEALTH_JS"),
         help="path to a JS file or raw JS injected into every page",
+    )
+    parser.add_argument(
+        "--locale",
+        default=os.getenv("MAGENTO_LOCALE", DEFAULT_LOCALE),
+        help="browser locale, e.g. de-DE or en-US (default: de-DE)",
     )
     parser.add_argument("--max-steps", type=int, default=env_int("MAGENTO_MAX_STEPS", DEFAULT_MAX_STEPS))
     parser.add_argument("--timeout", type=float, default=env_float("MAGENTO_TIMEOUT", DEFAULT_TIMEOUT))
@@ -429,22 +533,35 @@ def analyze_cloudflare(
     unique = sorted(set(markers))
     generic = {"http 403", "navigation status 403"}
     evidence = [marker for marker in unique if marker not in generic]
-    return {"cloudflare": bool(evidence) or strong, "strong": strong, "markers": unique}
+    return {
+        "cloudflare": bool(evidence) or strong,
+        "blocked": strong,
+        "strong": strong,
+        "markers": unique,
+    }
 
 
-def combine_platform(page_values: list[Any]) -> tuple[str, list[str]]:
-    counts: dict[str, int] = {}
+def combine_platform(page_values: list[Any]) -> tuple[str, list[str], int]:
+    scores: dict[str, int] = {}
     markers: list[str] = []
     for value in page_values:
         if not isinstance(value, dict):
             continue
         platform = str(value.get("platform") or "unknown").lower()
         if platform != "unknown":
-            counts[platform] = counts.get(platform, 0) + 1
+            raw_scores = value.get("scores")
+            score = 0
+            if isinstance(raw_scores, dict):
+                try:
+                    score = int(raw_scores.get(platform) or 0)
+                except (TypeError, ValueError):
+                    score = 0
+            scores[platform] = scores.get(platform, 0) + max(score, 1)
         markers.extend(str(marker) for marker in (value.get("markers") or []))
-    if not counts:
-        return "unknown", sorted(set(markers))
-    return max(counts, key=counts.get), sorted(set(markers))
+    if not scores:
+        return "unknown", sorted(set(markers)), 0
+    platform = max(scores, key=scores.get)
+    return platform, sorted(set(markers)), min(100, scores[platform])
 
 
 async def wait_for_cdp(port: int, timeout: float = 30.0) -> None:
@@ -469,9 +586,9 @@ async def launch_context(pw: Playwright, args: argparse.Namespace) -> tuple[Brow
 
     proxy = parse_proxy(args.proxy)
     viewport = parse_viewport(args.viewport)
-    stealth = DEFAULT_STEALTH_JS
-    if args.stealth_js:
-        stealth += "\n" + load_stealth_js(args.stealth_js)
+    locale = parse_locale(args.locale)
+    extra_stealth = load_stealth_js(args.stealth_js) if args.stealth_js else None
+    stealth = build_stealth_js(locale, extra_stealth)
     cookies: list[dict[str, Any]] | None = None
     if args.cookies:
         cookies = json.loads(Path(args.cookies).read_text(encoding="utf-8"))
@@ -496,7 +613,7 @@ async def launch_context(pw: Playwright, args: argparse.Namespace) -> tuple[Brow
         "headless": args.headless,
         "args": launch_args,
         "viewport": viewport,
-        "locale": "de-DE",
+        "locale": locale,
     }
     if proxy:
         options["proxy"] = proxy
@@ -536,6 +653,16 @@ async def open_url(context: BrowserContext, url: str) -> tuple[Page, Any, str | 
     except Exception as exc:
         nav_error = f"{type(exc).__name__}: {exc}"
     return page, response, nav_error
+
+
+async def close_other_pages(context: BrowserContext, keep: Page | None = None) -> None:
+    for page in list(context.pages):
+        if page is keep:
+            continue
+        try:
+            await page.close()
+        except Exception:
+            pass
 
 
 async def with_cdp_pages(
@@ -602,8 +729,8 @@ async def detect_cloudflare_via_cdp(pw: Playwright) -> dict[str, Any]:
     return await with_cdp_pages(pw, detect)
 
 
-async def detect_platform_via_cdp(pw: Playwright) -> tuple[str, list[str]]:
-    async def detect(browser: Any, pages: list[Page]) -> tuple[str, list[str]]:
+async def detect_platform_via_cdp(pw: Playwright) -> tuple[str, list[str], int]:
+    async def detect(browser: Any, pages: list[Page]) -> tuple[str, list[str], int]:
         values: list[Any] = []
         for page in pages:
             if not host_matches(page.url, CURRENT_URL):
@@ -619,17 +746,38 @@ async def detect_platform_via_cdp(pw: Playwright) -> tuple[str, list[str]]:
 
 async def capture_checkout_screenshot(
     pw: Playwright, url: str, index: int, screenshot_dir: str
-) -> str | None:
-    async def capture(browser: Any, pages: list[Page]) -> str | None:
-        candidates = [
-            page
-            for page in pages
-            if page.url and not page.url.startswith("about:") and CHECKOUT_RE.search(page.url)
-        ]
+) -> dict[str, Any] | None:
+    async def capture(browser: Any, pages: list[Page]) -> dict[str, Any] | None:
+        candidates: list[tuple[int, Page, dict[str, Any]]] = []
+        for page in pages:
+            if not page.url or page.url.startswith(("about:", "chrome://")):
+                continue
+            if not host_matches(page.url, url):
+                continue
+            path_only = urlparse(page.url).path or ""
+            if CHECKOUT_CART_RE.search(path_only):
+                continue
+            if not CHECKOUT_RE.search(page.url):
+                continue
+            try:
+                info = await page.evaluate(CHECKOUT_FORM_JS)
+            except Exception:
+                continue
+            if not isinstance(info, dict) or not info.get("form"):
+                continue
+            score = int(info.get("score") or 0)
+            if re.search(r"shipping|delivery|address", page.url, re.IGNORECASE):
+                score += 2
+            candidates.append((score, page, info))
         if not candidates:
             return None
-        preferred = [page for page in candidates if host_matches(page.url, CURRENT_URL)]
-        page = (preferred or candidates)[0]
+        _, page, info = max(candidates, key=lambda item: item[0])
+        try:
+            info = await page.evaluate(CHECKOUT_FORM_JS)
+        except Exception:
+            return None
+        if not isinstance(info, dict) or not info.get("form"):
+            return None
         host = urlparse(url).hostname or "site"
         safe_host = re.sub(r"[^A-Za-z0-9._-]+", "_", host)
         path = Path(screenshot_dir) / f"{index:02d}_{safe_host}.png"
@@ -641,7 +789,13 @@ async def capture_checkout_screenshot(
                 await page.screenshot(path=str(path))
             except Exception:
                 return None
-        return str(path)
+        return {
+            "path": str(path),
+            "url": page.url,
+            "form_verified": True,
+            "fields": int(info.get("fields") or 0),
+            "score": int(info.get("score") or 0),
+        }
 
     return await with_cdp_pages(pw, capture)
 
@@ -747,9 +901,12 @@ def cloudflare_from_text(text: str | None) -> bool:
     lowered = text.lower()
     if re.search(r'cloudflare[_\s-]*blocked["\']?\s*[:=]\s*false', lowered):
         return False
-    if "not blocked by cloudflare" in lowered or "cloudflare did not block" in lowered:
-        return False
-    if re.search(r"\b(?:no|not|without|never)\b[^.\n]{0,50}\bcloudflare\b", lowered):
+    negative_patterns = (
+        r"\b(?:not|never)\s+(?:blocked|challenged)\s+by\s+cloudflare\b",
+        r"\bcloudflare\s+(?:did|does|is)\s+not\s+(?:block|challenge|protect)\b",
+        r"\b(?:no|without)\s+cloudflare\s+(?:block|challenge|protection)\b",
+    )
+    if any(re.search(pattern, lowered) for pattern in negative_patterns):
         return False
     return bool(
         re.search(
@@ -780,7 +937,6 @@ async def run(args: argparse.Namespace) -> int:
     try:
         context, temp_dir = await launch_context(pw, args)
         await wait_for_cdp(args.cdp_port)
-        agent_browser = Browser(cdp_url=cdp_url, keep_alive=True)
         print(f"Browser ready at {cdp_url} (profile: {'temporary' if temp_dir else args.profile_dir})")
         print(f"LLM: {llm}")
 
@@ -790,16 +946,21 @@ async def run(args: argparse.Namespace) -> int:
             record: dict[str, Any] = {
                 "url": url,
                 "platform": "unknown",
+                "platform_confidence": 0,
                 "cloudflare": False,
+                "cloudflare_blocked": False,
                 "status": "error",
                 "agent_success": None,
                 "error": None,
                 "final_result": None,
                 "cart": None,
                 "screenshot": None,
+                "checkout_form_verified": False,
+                "checkout_url": None,
             }
 
             page, nav_response, nav_error = await open_url(context, url)
+            await close_other_pages(context, keep=page)
             if nav_error:
                 record["navigation_error"] = nav_error
                 record["error"] = nav_error
@@ -819,12 +980,14 @@ async def run(args: argparse.Namespace) -> int:
             nav_status = nav_response.status if nav_response is not None else None
             nav_server = nav_response.headers.get("server") if nav_response is not None else None
             pre_cf = analyze_cloudflare([cf_value], cookies, nav_status, nav_server)
-            pre_platform, pre_markers = combine_platform([platform_value])
+            pre_platform, pre_markers, pre_confidence = combine_platform([platform_value])
             record["platform"] = pre_platform
+            record["platform_confidence"] = pre_confidence
             record["cloudflare"] = pre_cf["cloudflare"]
+            record["cloudflare_blocked"] = pre_cf["blocked"]
             record["cloudflare_markers"] = pre_cf["markers"]
 
-            if pre_cf["strong"]:
+            if pre_cf["blocked"]:
                 await page.wait_for_timeout(5000)
                 try:
                     cf_value = await page.evaluate(CLOUDFLARE_JS)
@@ -836,7 +999,7 @@ async def run(args: argparse.Namespace) -> int:
                     cookies = []
                 pre_cf = analyze_cloudflare([cf_value], cookies, nav_status, nav_server)
 
-            if pre_cf["strong"]:
+            if pre_cf["blocked"]:
                 try:
                     cart = await read_cart_via_cdp(pw)
                 except Exception:
@@ -844,6 +1007,7 @@ async def run(args: argparse.Namespace) -> int:
                 record.update(
                     {
                         "cloudflare": True,
+                        "cloudflare_blocked": True,
                         "cloudflare_markers": pre_cf["markers"],
                         "status": "blocked",
                         "final_result": "Skipped: Cloudflare challenge detected",
@@ -856,6 +1020,7 @@ async def run(args: argparse.Namespace) -> int:
 
             agent = None
             try:
+                agent_browser = Browser(cdp_url=cdp_url, keep_alive=True)
                 agent = Agent(task=build_task(url), llm=llm, browser=agent_browser, tools=tools)
                 agent_result = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
                 record["agent_status"] = str(agent_result.status)
@@ -873,6 +1038,12 @@ async def run(args: argparse.Namespace) -> int:
                         await agent.close()
                     except Exception:
                         pass
+                if agent_browser is not None:
+                    try:
+                        await agent_browser.stop()
+                    except Exception:
+                        pass
+                    agent_browser = None
 
             try:
                 cart = await read_cart_via_cdp(pw)
@@ -890,39 +1061,50 @@ async def run(args: argparse.Namespace) -> int:
             try:
                 post_cf = await detect_cloudflare_via_cdp(pw)
             except Exception:
-                post_cf = {"cloudflare": False, "strong": False, "markers": []}
+                post_cf = {"cloudflare": False, "blocked": False, "strong": False, "markers": []}
             try:
-                post_platform, post_markers = await detect_platform_via_cdp(pw)
+                post_platform, post_markers, post_confidence = await detect_platform_via_cdp(pw)
             except Exception:
-                post_platform, post_markers = "unknown", []
+                post_platform, post_markers, post_confidence = "unknown", [], 0
 
-            platform = post_platform if post_platform != "unknown" else pre_platform
+            if post_platform != "unknown":
+                platform = post_platform
+                platform_confidence = post_confidence
+            else:
+                platform = pre_platform
+                platform_confidence = pre_confidence
             if platform == "unknown":
                 platform = platform_from_text(record.get("final_result"))
+                if platform != "unknown":
+                    platform_confidence = 20
             if cart.get("in_cart"):
                 platform = "magento"
-            cf_from_agent = cloudflare_from_text(record.get("final_result"))
-            cloudflare = bool(pre_cf["cloudflare"] or post_cf["cloudflare"] or cf_from_agent)
-            cf_strong = bool(pre_cf["strong"] or post_cf["strong"] or cf_from_agent)
+                platform_confidence = max(platform_confidence, 100)
+            cf_blocked_from_agent = cloudflare_from_text(record.get("final_result"))
+            cloudflare = bool(pre_cf["cloudflare"] or post_cf["cloudflare"] or cf_blocked_from_agent)
+            cloudflare_blocked = bool(
+                pre_cf.get("blocked") or post_cf.get("blocked") or cf_blocked_from_agent
+            )
             markers = sorted(set(pre_cf["markers"]) | set(post_cf["markers"]))
 
             record["platform"] = platform
+            record["platform_confidence"] = platform_confidence
             record["platform_markers"] = sorted(set(pre_markers) | set(post_markers))
             record["cloudflare"] = cloudflare
+            record["cloudflare_blocked"] = cloudflare_blocked
             record["cloudflare_markers"] = markers
             record["cart"] = cart
 
-            screenshot = None
-            if cart.get("in_cart") or (
-                platform not in {"magento", "unknown"}
-                and record.get("agent_status") == "completed"
-                and record.get("agent_success") is not False
-            ):
+            screenshot_info = None
+            if cart.get("in_cart"):
                 try:
-                    screenshot = await capture_checkout_screenshot(pw, url, index, args.screenshot_dir)
+                    screenshot_info = await capture_checkout_screenshot(pw, url, index, args.screenshot_dir)
                 except Exception:
-                    screenshot = None
-            record["screenshot"] = screenshot
+                    screenshot_info = None
+            record["screenshot"] = screenshot_info.get("path") if screenshot_info else None
+            record["checkout_form_verified"] = bool(screenshot_info and screenshot_info.get("form_verified"))
+            record["checkout_url"] = screenshot_info.get("url") if screenshot_info else None
+            record["checkout_fields"] = screenshot_info.get("fields") if screenshot_info else None
 
             agent_failed = bool(
                 record.get("error")
@@ -930,13 +1112,13 @@ async def run(args: argparse.Namespace) -> int:
                 or record.get("agent_status") in {"error", "timeout", "max_steps", "exception"}
                 or record.get("agent_success") is False
             )
-            if cart.get("in_cart") and screenshot:
+            if cart.get("in_cart") and record["checkout_form_verified"] and record["screenshot"]:
                 status = "success"
             elif cart.get("in_cart"):
                 status = "cart_verified_no_checkout"
-            elif cf_strong:
+            elif cloudflare_blocked:
                 status = "blocked"
-            elif platform not in {"unknown", "magento"}:
+            elif platform not in {"unknown", "magento"} and platform_confidence >= 20:
                 status = "platform_mismatch"
             elif agent_failed:
                 status = "error"
@@ -948,8 +1130,9 @@ async def run(args: argparse.Namespace) -> int:
 
             cart_info = cart.get("summary_count", 0) if isinstance(cart, dict) else 0
             print(
-                f"  platform={platform} cloudflare={cloudflare} status={status} "
-                f"summary_count={cart_info} screenshot={screenshot}"
+                f"  platform={platform} confidence={platform_confidence} "
+                f"cloudflare={cloudflare} blocked={cloudflare_blocked} status={status} "
+                f"summary_count={cart_info} screenshot={record['screenshot']}"
             )
 
             if args.stop_on_success and cart.get("in_cart"):

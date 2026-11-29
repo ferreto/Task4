@@ -71,6 +71,93 @@ One script (or a small module) with these responsibilities:
 5. Updated `.gitignore` (`.env`, `checkout_screenshots/`, results JSON).
 6. README (or module docstring) — how to run.
 
+## How to run
+
+Requirements: Python 3.11+, a Chromium-based browser, and a DeepSeek API key.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+Copy-Item .env.example .env
+# Put DEEPSEEK_API_KEY=... into .env (never commit .env)
+```
+
+If the Playwright-managed Chromium is unavailable, use an installed browser:
+
+```powershell
+python magento_cart_agent.py --urls urls.txt --channel chrome
+# or: --channel msedge
+```
+
+Run all URLs from `urls.txt` (blank lines and `#` comments are ignored; bare
+domains get `https://`):
+
+```powershell
+python magento_cart_agent.py --urls urls.txt
+```
+
+Useful options:
+
+```powershell
+python magento_cart_agent.py --urls urls.txt --headless --max-steps 40 --timeout 240
+python magento_cart_agent.py --urls urls.txt --locale en-US --channel chrome
+python magento_cart_agent.py --urls urls.txt --stop-on-success
+python magento_cart_agent.py --help
+```
+
+`--locale` defaults to `de-DE` (also configurable with `MAGENTO_LOCALE`).
+The key is read from `DEEPSEEK_API_KEY` / `.env`; other CLI flags have
+`MAGENTO_*` environment equivalents.
+
+Outputs:
+
+- `results.json` — one record per URL.
+- `checkout_screenshots/<NN>_<domain>.png` — checkout screenshot, created only
+  when the script independently verifies a Magento cart and a visible
+  delivery/shipping address form on the same host and port as the current URL.
+
+Each result record contains:
+
+```json
+{
+  "url": "https://shop.example/",
+  "platform": "magento",
+  "platform_confidence": 100,
+  "platform_markers": ["localStorage:mage-cache-storage"],
+  "cloudflare": false,
+  "cloudflare_blocked": false,
+  "cloudflare_markers": [],
+  "status": "success",
+  "agent_success": true,
+  "agent_status": "completed",
+  "error": null,
+  "final_result": "...",
+  "cart": {
+    "in_cart": true,
+    "summary_count": 1,
+    "items_count": 1,
+    "subtotal": 19.99,
+    "skus": ["1234"],
+    "url": "https://shop.example/checkout/#shipping"
+  },
+  "screenshot": "checkout_screenshots/01_shop.example.png",
+  "checkout_form_verified": true,
+  "checkout_url": "https://shop.example/checkout/#shipping",
+  "checkout_fields": 5
+}
+```
+
+`status` values:
+
+- `success` — Magento cart independently verified, checkout form verified, screenshot saved.
+- `cart_verified_no_checkout` — cart verified, but no verified shipping form/screenshot.
+- `blocked` — Cloudflare challenge/CAPTCHA/403 or the agent explicitly reported a Cloudflare block.
+- `platform_mismatch` — a non-Magento platform was detected confidently.
+- `no_cart` — no cart and no platform/blocker diagnosis.
+- `error` — navigation/agent failure or another unrecoverable error.
+
 ## 1. Input file and URL normalization
 
 - One URL per line; ignore blank lines and lines starting with `#`.
@@ -163,19 +250,21 @@ The prompt must make the agent: (1) inspect where it landed, (2) close every ove
 - Iterate all URLs (default). Add a `--stop-on-success` flag to stop after the first verified cart (default **off**).
 - Before each agent run, record the "current URL" (used to scope the cart read).
 - After each agent run, independently re-read the cart (ground truth) — do not trust the agent's self-reported success.
-- Record per-URL: `url`, `platform` (detected shop platform), `cloudflare` (bool), `status`, `agent_success`, `error`, `final_result`, `cart`, `screenshot`. Write a JSON results file at the end.
+- Record per-URL: `url`, `platform` (detected shop platform), `platform_confidence`, `platform_markers`, `cloudflare` (any Cloudflare signal, including `__cf_bm`), `cloudflare_blocked` (challenge/CAPTCHA/403 or an explicit agent report), `cloudflare_markers`, `status`, `agent_success`, `error`, `final_result`, `cart`, `screenshot`, `checkout_form_verified`, `checkout_url`. Write a JSON results file at the end.
+- `cloudflare` alone does not mean blocked: an `__cf_bm` cookie is recorded as `cloudflare: true`, but only a strong challenge sets `cloudflare_blocked: true` and `status: "blocked"`.
 
 ## 8. Checkout screenshot
 
-After a successful cart, the script (not the agent) takes the screenshot:
+After an independently verified Magento cart, the script (not the agent) takes the screenshot:
 
-- Connect over CDP, find the page whose URL looks like a checkout (`checkout` / `onepage` / `kasse` / `cassa`), preferring the current site.
+- Connect over CDP, find the page whose URL looks like a checkout (`checkout` / `onepage` / `kasse` / `cassa`), strictly on the current host **and port**.
+- Exclude `/checkout/cart` and require a visible delivery/shipping address form (street, ZIP, city, plus country/contact); the URL alone is not enough.
 - `page.screenshot(path=...)` and save under `checkout_screenshots/<NN>_<domain>.png`.
-- Record the path in the results JSON.
+- Record the path, verified checkout URL and field count in the results JSON.
 
 ## 9. CLI / environment
 
-Suggested options: `--urls`, `--llm` (`auto|deepseek|openai|anthropic|google`), `--model`, `--api-key`, `--cdp-port`, `--profile-dir`, `--channel`, `--executable-path`, `--headless`, `--proxy`, `--user-agent`, `--cookies`, `--stealth-js`, `--max-steps`, `--timeout`, `--stop-on-success`, `--screenshot-dir`, `--output`, `--env-file`. Mirror the important ones as environment variables (`MAGENTO_*`, `DEEPSEEK_API_KEY`).
+Suggested options: `--urls`, `--llm` (`auto|deepseek|openai|anthropic|google`), `--model`, `--api-key`, `--cdp-port`, `--profile-dir`, `--channel`, `--executable-path`, `--headless`, `--proxy`, `--user-agent`, `--viewport`, `--cookies`, `--stealth-js`, `--locale`, `--max-steps`, `--timeout`, `--stop-on-success`, `--screenshot-dir`, `--output`, `--env-file`. Mirror the important ones as environment variables (`MAGENTO_*`, `DEEPSEEK_API_KEY`).
 
 ## Acceptance checklist
 
