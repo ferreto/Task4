@@ -68,7 +68,7 @@ One script (or a small module) with these responsibilities:
 2. `requirements.txt` — updated (`browser-use`, `python-dotenv`).
 3. `.env.example` — template (with `DEEPSEEK_API_KEY`).
 4. `urls.txt` — sample input.
-5. Updated `.gitignore` (`.env`; sample results and screenshots are committed for review).
+5. Updated `.gitignore` (`.env`, `checkout_screenshots/`, results JSON).
 6. README (or module docstring) — how to run.
 
 ## How to run

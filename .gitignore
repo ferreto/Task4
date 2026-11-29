@@ -10,6 +10,8 @@ venv/
 !.env.example
 
 # Generated artifacts
+checkout_screenshots/
+results.json
 results_*.json
 *.log
 
